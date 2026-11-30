@@ -388,6 +388,57 @@ async def test_redirect_destination_checked_before_request(monkeypatch, target):
     assert seen == ['https://public.example/feed']
 
 
+async def test_cross_origin_redirect_uses_prepared_request(monkeypatch):
+    _public_dns(monkeypatch)
+    seen = []
+
+    def handle(request):
+        seen.append((request.url.host, "authorization" in request.headers))
+        if request.url.host == "feed.example":
+            return httpx.Response(302, headers={"Location": "https://cdn.example/feed"})
+        return httpx.Response(200, text=_RSS)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), auth=("fixture", "fixture"),
+    ) as client:
+        entries, *_ = await HttpFeedFetcher(client).fetch("https://feed.example/start")
+    assert len(entries) == 2
+    assert seen == [("feed.example", True), ("cdn.example", False)]
+
+
+async def test_feed_parser_receives_only_in_memory_content(monkeypatch):
+    _public_dns(monkeypatch)
+    parse = ingester_module.feedparser.parse
+    payload = _RSS.replace("UTF-8", "ISO-8859-1").replace("Test Feed", "Café").encode("latin-1")
+
+    def parse_stream(stream, **kwargs):
+        assert stream.read() == payload
+        stream.seek(0)
+        return parse(stream, **kwargs)
+
+    monkeypatch.setattr(ingester_module.feedparser, "parse", parse_stream)
+    async with _mock_client(lambda _: httpx.Response(
+        200, content=payload, headers={"Content-Type": "application/rss+xml; charset=iso-8859-1"},
+    )) as client:
+        entries, title, *_ = await HttpFeedFetcher(client).fetch("https://feed.example/feed")
+    assert len(entries) == 2
+    assert title == "Café"
+
+
+async def test_missing_redirect_location_rejected(monkeypatch):
+    _public_dns(monkeypatch)
+    async with _mock_client(lambda _: httpx.Response(302)) as client:
+        with pytest.raises(ValueError, match="Location"):
+            await HttpFeedFetcher(client).fetch("https://feed.example/feed")
+
+
+async def test_empty_resolution_does_not_send(monkeypatch):
+    monkeypatch.setattr(ingester_module, "_resolve_addresses", lambda _: [])
+    async with _mock_client(lambda _: pytest.fail("request sent without an address")) as client:
+        with pytest.raises(ValueError, match="no addresses"):
+            await HttpFeedFetcher(client).fetch("https://feed.example/feed")
+
+
 async def test_relative_redirect_and_conditional_response(monkeypatch):
     seen = []
     monkeypatch.setattr(ingester_module, '_resolve_addresses', lambda host: ['93.184.216.34'])
