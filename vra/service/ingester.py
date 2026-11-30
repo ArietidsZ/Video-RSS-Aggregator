@@ -23,6 +23,7 @@ import logging
 import socket
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from io import BytesIO
 from typing import Any
 from urllib.parse import urlparse
 
@@ -37,6 +38,7 @@ log = logging.getLogger(__name__)
 
 _FETCH_TIMEOUT_S = 30.0
 _ERROR_MAX_CHARS = 800
+_MAX_FEED_REDIRECTS = 5
 
 
 # --------------------------------------------------------------------------
@@ -158,10 +160,47 @@ class HttpFeedFetcher:
     ) -> tuple[list[dict[str, Any]], str | None, str | None, str | None, bool]:
         """Conditional GET + parse. Returns (entries, title, site_url, etag,
         not_modified); on HTTP 304 entries is empty and not_modified True."""
-        parts = urlparse(url)
-        if parts.scheme not in ("http", "https"):
-            raise ValueError(f"unsupported feed url scheme: {parts.scheme!r}")
-        host = parts.hostname
+        headers: dict[str, str] = {}
+        if etag:
+            headers["If-None-Match"] = etag
+        if last_modified:
+            headers["If-Modified-Since"] = last_modified
+        initial_url = httpx.URL(url)
+        await self._validate_url(initial_url)
+        response = await self._client.get(
+            initial_url, headers=headers, timeout=_FETCH_TIMEOUT_S, follow_redirects=False,
+        )
+        for hop in range(_MAX_FEED_REDIRECTS + 1):
+            if response.status_code not in {301, 302, 303, 307, 308}:
+                break
+            request = response.next_request
+            if request is None or not response.headers.get("location"):
+                raise ValueError("feed redirect has no Location header")
+            if hop == _MAX_FEED_REDIRECTS:
+                raise ValueError("feed redirect limit exceeded")
+            # Use HTTPX's prepared request (including its origin-specific headers).
+            await self._validate_url(request.url)
+            response = await self._client.send(request, auth=None, follow_redirects=False)
+        if response.status_code == 304:
+            return [], None, None, None, True
+        response.raise_for_status()
+
+        # A stream means data only: feedparser must not open a URL or filename.
+        content_type = response.headers.get("content-type")
+        parsed = await asyncio.to_thread(
+            feedparser.parse, BytesIO(response.content),
+            response_headers={"content-type": content_type} if content_type else {},
+        )
+        entries = [_map_entry(entry) for entry in parsed.entries]
+        feed_title = parsed.feed.get("title") or None
+        site_url = parsed.feed.get("link") or None
+        new_etag = response.headers.get("ETag")
+        return entries, feed_title, site_url, new_etag, False
+
+    async def _validate_url(self, url: httpx.URL) -> None:
+        if url.scheme not in ("http", "https"):
+            raise ValueError(f"unsupported feed url scheme: {url.scheme!r}")
+        host = url.raw_host.decode("ascii")
         if not host:
             raise ValueError(f"feed url has no host: {url!r}")
         if not self._allow_private:
@@ -170,6 +209,8 @@ class HttpFeedFetcher:
             except ValueError as exc:
                 log.warning("ssrf guard rejected feed %s: %s", url, exc)
                 raise
+            if not addresses:
+                raise ValueError(f"feed host {host!r} has no addresses")
             for addr in addresses:
                 ip = _as_ip(addr)
                 if ip is None or _is_forbidden(ip):
@@ -177,28 +218,6 @@ class HttpFeedFetcher:
                         f"refusing feed host {host!r}: "
                         f"resolves to private/reserved {addr!r}"
                     )
-
-        headers: dict[str, str] = {}
-        if etag:
-            headers["If-None-Match"] = etag
-        if last_modified:
-            headers["If-Modified-Since"] = last_modified
-        response = await self._client.get(
-            url,
-            headers=headers,
-            timeout=_FETCH_TIMEOUT_S,
-            follow_redirects=True,
-        )
-        if response.status_code == 304:
-            return [], None, None, None, True
-        response.raise_for_status()
-
-        parsed = await asyncio.to_thread(feedparser.parse, response.text)
-        entries = [_map_entry(entry) for entry in parsed.entries]
-        feed_title = parsed.feed.get("title") or None
-        site_url = parsed.feed.get("link") or None
-        new_etag = response.headers.get("ETag")
-        return entries, feed_title, site_url, new_etag, False
 
 
 # --------------------------------------------------------------------------
