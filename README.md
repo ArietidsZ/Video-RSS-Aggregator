@@ -7,24 +7,37 @@ One durable SQLite job queue drives everything.
 
 **No fallbacks, one efficient stack, one posture.** Exactly one inference
 path (an OpenAI-compatible server, engine-agnostic by contract) and one
-ASR path (`/v1/audio/transcriptions`). One model choice, chosen by
-iso-footprint scaling: the **largest model at the most aggressive
-verified quantization** that fits the ~4 GB VRAM / ~4 GB RAM envelope —
-target **Qwen3.5-9B @ ~2.5 bpw GSQ/RCO-refined weights + quantized KV
-(q8_0/q4_0-class) + Qwen3-ASR @ Q8**. Concrete artifacts, runtime, and
-config defaults are frozen in the model phase (see
-`docs/v2/RESEARCH.md` §S7) — the framework ships engine-agnostic today.
+ASR path (`/v1/audio/transcriptions`). The default posture runs standard
+upstream quantized weights (e.g., `unsloth/Qwen3.5-9B-GGUF` or AWQ/MLX
+equivalents + `Qwen3-ASR-1.7B` Q8_0) over `llama-server`, `oMLX`, `vLLM`,
+or any frontier API endpoint — no custom quantization fork is required.
+
+## Positioning & non-goals
+
+This repository is intentionally scoped as a **headless "Video RSS →
+local VLM (scene frames + transcript) → RSS 2.0" middleware** that plugs
+between feed producers (`RSSHub`, YouTube/channel feeds) and standard RSS
+readers / bookmarking tools (`FreshRSS`, `Miniflux`, `Karakeep`).
+
+Use mature existing open-source tools instead if your primary goal is:
+- **On-demand single-video AI notes** (URL → Markdown): `JefferyHcool/BiliNote`, `lycohana/BiliSum`, `martinopiaggi/summarize`
+- **Video archiving / self-hosted media / podcast feeds**: `tubearchivist/tubearchivist`, `kieraneglin/pinchflat`, `jmbannon/ytdl-sub`, `mxpv/podsync`
+- **Feed generation & reading**: `DIYgod/RSSHub`, `FreshRSS/FreshRSS`, `karakeep-app/karakeep`
+
+Non-goals for this repo: building a full RSS reader UI, a permanent video
+library, or bespoke model quantization research (`GSQ/RCO` notes in
+`docs/v2/RESEARCH.md` are retained as historical reference only and do
+not block deployment).
 
 ## Status
 
 - **Framework: complete.** store/service (SQLite WAL + durable queue),
   inference contracts, API/CLI/GUI, RSS builder — all merged; legacy v1
   deleted; 211 tests green (incl. end-to-end integration).
-- **Model phase: pending.** ① GSQ+RCO self-quantization of Qwen3.5-9B
-  (2.5 bpw primary / 2.75 bpw alt, `-mtp` build), ② KV-dtype ablation
-  (bf16 vs q8_0/q4_0), ③ runtime bake-off (ExLlamaV3 vision check vs
-  GGUF runtime), ④ ASR 0.6B vs 1.7B on real videos. Outcomes land as
-  config defaults + one launch recipe — no code changes expected.
+- **Model serving: upstream-first.** Consume standard upstream GGUF / AWQ /
+  MLX models via any OpenAI-compatible server (`vra engine` prints ready
+  commands); self-quantization and runtime bake-offs are dropped from the
+  project roadmap.
 
 ## Quick start
 
