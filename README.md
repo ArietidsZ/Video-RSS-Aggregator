@@ -5,12 +5,13 @@ transcript (subtitles, Qwen3-ASR) → scene-aware frames (single ffmpeg
 decode pass) → summary by a local Qwen 3.5 vision model → publish as RSS.
 One durable SQLite job queue drives everything.
 
-**No fallbacks, one efficient stack, one posture.** Exactly one inference
-path (an OpenAI-compatible server, engine-agnostic by contract) and one
-ASR path (`/v1/audio/transcriptions`). The default posture runs standard
-upstream quantized weights (e.g., `unsloth/Qwen3.5-9B-GGUF` or AWQ/MLX
-equivalents + `Qwen3-ASR-1.7B` Q8_0) over `llama-server`, `oMLX`, `vLLM`,
-or any frontier API endpoint — no custom quantization fork is required.
+**Native-optimal serving per platform, zero portability tax.** VRA keeps
+exactly one thin wire contract (OpenAI-compatible `/v1/chat/completions`
+and `/v1/audio/transcriptions`), so **each host runs its own native fastest
+inference framework** instead of sacrificing throughput for one universal
+runtime: MLX (`oMLX` / `mlx-vlm` + `mlx-audio`) on Apple Silicon, CUDA
+Tensor-Core engines (`vLLM` / `SGLang` / `TensorRT-LLM`) on NVIDIA GPUs,
+and `vLLM` (ROCm/HIP) on AMD GPUs — no custom quantization fork required.
 
 ## Positioning & non-goals
 
@@ -34,10 +35,12 @@ not block deployment).
 - **Framework: complete.** store/service (SQLite WAL + durable queue),
   inference contracts, API/CLI/GUI, RSS builder — all merged; legacy v1
   deleted; 211 tests green (incl. end-to-end integration).
-- **Model serving: upstream-first.** Consume standard upstream GGUF / AWQ /
-  MLX models via any OpenAI-compatible server (`vra engine` prints ready
-  commands); self-quantization and runtime bake-offs are dropped from the
-  project roadmap.
+- **Model serving: platform-native optimal.** Run each host's fastest native
+  OpenAI-compatible server (`oMLX`/`mlx-vlm` on Apple Silicon,
+  `vLLM`/`SGLang`/`TensorRT-LLM` on NVIDIA CUDA, `vLLM` ROCm on AMD) and
+  verify connectivity with `vra doctor` (`vra engine`); self-quantization
+  and cross-platform lowest-common-denominator runtimes are dropped from
+  the roadmap.
 
 ## Quick start
 
@@ -57,17 +60,17 @@ curl -s localhost:8080/rss?limit=20                 # consume the output
 
 ## The stack (one posture — `vra engine` prints these exact commands)
 
-| role | model · quant | size |
+| host platform | native optimal engine | recommended VLM + ASR stack |
 |---|---|---|
-| VLM (port 8000) | **Qwen3.5-9B · UD-IQ3_XXS GGUF** (`unsloth/Qwen3.5-9B-GGUF`) | 4.0 GB |
-| VLM on vLLM/CUDA | Qwen3.5-9B · INT4-AWQ + `--kv-cache-dtype fp8` | ≈5.5 GB |
-| ASR (port 8081) | **Qwen3-ASR-1.7B · Q8_0 GGUF** (`ggml-org`) | 1.9 GB |
+| **macOS · Apple Silicon** | **`oMLX` / `mlx-vlm` + `mlx-audio`** (Metal + unified memory + native MTP) | `Qwen3.5-9B` MLX 4-bit/8-bit + `Qwen3-ASR-1.7B` MLX |
+| **Linux / Windows · NVIDIA CUDA** | **`vLLM` / `SGLang` / `TensorRT-LLM`** (Tensor Cores + FlashInfer + FP8 KV) | `Qwen3.5-9B` FP8 / NVFP4 / INT4-AWQ (`--kv-cache-dtype fp8`) + `Qwen3-ASR-1.7B` CUDA |
+| **Linux · AMD ROCm** | **`vLLM` (ROCm / HIP)** | `Qwen3.5-9B` AWQ/FP8 + `Qwen3-ASR-1.7B` ROCm |
+| **Non-CUDA / Non-Apple fallback** | `OpenVINO` / `FastFlowLM` (NPU) / `llama-server` (Vulkan) | `Qwen3.5-9B` GGUF + `Qwen3-ASR-1.7B` Q8_0 GGUF (compatibility tier only) |
 
-`llama-server --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn` on the
-VLM instance. oMLX (Apple Silicon, native MTP) serves the same 9B model
-as an alternative engine. Frontier APIs ride the same wire protocol via
-`VRA_ENGINE_BASE_URL` + `VRA_ENGINE_API_KEY`. Peak working set ≈ 8.4 GB
-(mmap-paged); no tiers, no smaller fallback models.
+Do **not** run `llama-server` on NVIDIA CUDA or Apple Silicon hosts where
+native CUDA Tensor-Core or MLX engines deliver substantially higher
+throughput and lower memory overhead. Frontier APIs ride the same wire
+protocol via `VRA_ENGINE_BASE_URL` + `VRA_ENGINE_API_KEY`.
 
 ## How it works
 
